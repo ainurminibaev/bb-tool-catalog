@@ -1,0 +1,35 @@
+{
+  "name": "bb-plugin-tool-catalog",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "bb": {
+    "name": "Tool Catalog",
+    "description": "Общий каталог MCP-инструментов: поиск по назначению, схема одного инструмента и вызов на хосте-владельце с проверкой доступа.",
+    "branding": {
+      "icon": "Wrench"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "host": "./host.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "smol-toml": "^1.9.1",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157"
+  },
+  "engines": {
+    "bb": ">=0.50.0",
+    "bbPluginSdk": ">=0.6.157 <0.7.0"
+  },
+  "scripts": {
+    "build": "bb plugin build .",
+    "test": "node --test policy.test.mjs codemode.test.mjs host.test.mjs"
+  }
+}
