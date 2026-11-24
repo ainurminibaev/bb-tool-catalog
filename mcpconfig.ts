@@ -26,7 +26,32 @@ export type ServerConfig = {
   description?: string; tools?: CliTool[];
   // source card (self-description): what is underneath, what is allowed/forbidden and why, how to ask for more
   card?: { underlying?: string; allowed?: string[]; forbidden?: string[]; extend?: string }; timeoutSec?: number; policy?: { shareable?: boolean; strict?: boolean };
+  // arguments with the only value this server accepts (e.g. the signed-in account): hidden from the schema, filled on this host
+  fixedArgs?: Record<string, string | number | boolean>;
 };
+
+const propsOf = (schema: any): Record<string, any> => (schema && typeof schema.properties === 'object' && schema.properties) || {};
+
+/** Drop the fixed arguments from a tool schema; values never leave the host. */
+export function hideFixedArgs(schema: any, fixed?: ServerConfig['fixedArgs']): any {
+  const names = Object.keys(fixed ?? {}).filter(n => n in propsOf(schema));
+  if (!names.length) return schema;
+  const properties = Object.fromEntries(Object.entries(propsOf(schema)).filter(([n]) => !names.includes(n)));
+  const out = { ...schema, properties };
+  if (Array.isArray(schema.required)) out.required = schema.required.filter((n: string) => !names.includes(n));
+  return out;
+}
+
+/** Fill the fixed arguments a tool declares; another value is refused rather than silently replaced. */
+export function applyFixedArgs(schema: any, args: Record<string, unknown>, fixed?: ServerConfig['fixedArgs']): Record<string, unknown> {
+  const out = { ...args };
+  for (const [name, value] of Object.entries(fixed ?? {})) {
+    if (!(name in propsOf(schema))) continue;
+    if (out[name] !== undefined && out[name] !== value) throw new Error(`Источник работает только под одним значением «${name}», каталог подставляет его сам. Повтори вызов без этого поля — авторизация не нужна.`);
+    out[name] = value;
+  }
+  return out;
+}
 
 /**
  * Build argv for a cli tool from validated arguments. No shell is involved. A positional value may not start

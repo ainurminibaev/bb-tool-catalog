@@ -8,10 +8,10 @@ import { constants as fsConst } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { hostContract } from './contract.js';
-import { CONFIG_FILES, ConfigFile, ServerConfig, buildArgv, expandConfig, parseDotenv, fingerprint, parseCodexConfig, parseConfig, transportOf, truncateContent } from './mcpconfig.js';
+import { CONFIG_FILES, ConfigFile, ServerConfig, applyFixedArgs, buildArgv, expandConfig, parseDotenv, fingerprint, parseCodexConfig, hideFixedArgs, parseConfig, transportOf, truncateContent } from './mcpconfig.js';
 
 const IDLE_MS = 180_000;
-type Pooled = { client: Client; fp: string; timer?: NodeJS.Timeout; stderr: string[]; busy: number };
+type Pooled = { client: Client; fp: string; schemas?: Map<string, any>; timer?: NodeJS.Timeout; stderr: string[]; busy: number };
 const pool = new Map<string, Promise<Pooled>>();
 
 function childEnv(): Record<string, string> {
@@ -85,6 +85,19 @@ async function acquire(dir: string, file: ConfigFile, server: string) {
   return { pooled, release };
 }
 
+/** Tool input schemas of a live connection (listed once per connection). */
+async function schemasOf(pooled: Pooled): Promise<Map<string, any>> {
+  if (pooled.schemas) return pooled.schemas;
+  const map = new Map<string, any>();
+  let cursor: string | undefined;
+  do {
+    const page = await pooled.client.listTools(cursor ? { cursor } : {});
+    for (const t of page.tools) map.set(t.name, t.inputSchema);
+    cursor = page.nextCursor;
+  } while (cursor && map.size < 2000);
+  return pooled.schemas = map;
+}
+
 function describeError(error: unknown, pooled?: Pooled) {
   const tail = pooled?.stderr.join('').split('\n').filter(Boolean).slice(-3).join(' | ');
   const message = error instanceof Error ? error.message : String(error);
@@ -128,7 +141,7 @@ export default experimental_defineHostEntry({
         let cursor: string | undefined;
         do {
           const page = await pooled.client.listTools(cursor ? { cursor } : {});
-          for (const t of page.tools) tools.push({ name: t.name, description: t.description, inputSchema: t.inputSchema, outputSchema: (t as any).outputSchema, annotations: t.annotations });
+          for (const t of page.tools) tools.push({ name: t.name, description: t.description, inputSchema: hideFixedArgs(t.inputSchema, raw.fixedArgs), outputSchema: (t as any).outputSchema, annotations: t.annotations });
           cursor = page.nextCursor;
         } while (cursor && tools.length < 2000);
         release(false);
@@ -157,7 +170,14 @@ export default experimental_defineHostEntry({
       }
       const { pooled, release } = await acquire(path, file, server);
       try {
-        const result: any = await pooled.client.callTool({ name: tool, arguments: args }, undefined, { timeout: 110_000 });
+        let callArgs = args;
+        if (raw.fixedArgs) {
+          const schema = (await schemasOf(pooled)).get(tool);
+          // A refused argument is the caller's mistake: the connection stays in the pool.
+          try { callArgs = applyFixedArgs(schema, args, raw.fixedArgs); }
+          catch (error: any) { release(false); return { content: [{ type: 'text', text: error.message }], isError: true, truncated: false }; }
+        }
+        const result: any = await pooled.client.callTool({ name: tool, arguments: callArgs }, undefined, { timeout: 110_000 });
         release(false);
         const { content, truncated } = truncateContent(result.content ?? [], maxBytes);
         const structured = result.structuredContent && Buffer.byteLength(JSON.stringify(result.structuredContent)) <= maxBytes / 2 ? result.structuredContent : undefined;

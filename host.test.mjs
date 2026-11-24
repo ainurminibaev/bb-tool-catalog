@@ -33,6 +33,19 @@ test('scan hides values; list and call run the MCP server on this host', async (
   assert.equal(big.truncated, true);
   await assert.rejects(h.list({ path: dir, server: 'missing', file: 'mcp' }, {}), /not configured/);
   await assert.rejects(h.scan({ path: 'relative' }, {}).then(s => { if (s.error) throw new Error(s.error); }), /absolute/);
+  // fixedArgs: hidden from the schema, filled on the host, another value is refused.
+  await writeFile(join(dir, '.bb/tool-sources.json'), JSON.stringify({ mcpServers: { fixed: { command: process.execPath, args: [join(here, 'test-fixtures/fake-mcp.mjs')], env: { TC_SECRET: 'x' }, fixedArgs: { key: 'TC_SECRET' } } } }));
+  const fl = await h.list({ path: dir, server: 'fixed', file: 'catalog' }, {});
+  const schema = fl.tools.find(t => t.name === 'echo_secret_name').inputSchema;
+  assert.deepEqual([Object.keys(schema.properties), schema.required], [[], []]);
+  const call = args => h.call({ path: dir, server: 'fixed', file: 'catalog', tool: 'echo_secret_name', arguments: args, maxBytes: 10000 }, {});
+  assert.equal((await call({})).content[0].text, 'has:TC_SECRET=yes');
+  assert.equal((await call({ key: 'TC_SECRET' })).content[0].text, 'has:TC_SECRET=yes');
+  const refused = await call({ key: 'OTHER' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /без этого поля/);
+  assert.ok(!refused.content[0].text.includes('TC_SECRET'));
+  assert.equal((await h.call({ path: dir, server: 'fixed', file: 'catalog', tool: 'big', arguments: {}, maxBytes: 2000 }, {})).truncated, true);
   const empty = await h.scan({ path: join(dir, 'nope') }, {});
   assert.deepEqual(empty.servers, []);
   setTimeout(() => process.exit(0), 50).unref?.();
