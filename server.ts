@@ -549,6 +549,11 @@ bb tools read-tools <источник> <tool,...>                отметит�
     execute: (input: any, ctx: any) => guard(() => doSearch(agentCaller(ctx), input.query, input.limit ?? 10)),
   });
   bb.agents.registerTool({
+    name: 'catalog_search', description: 'То же, что tool_search (имя для Codex, где tool_search занят встроенным инструментом). Найти внешний инструмент (MCP на любом хосте BB) по назначению: «прочитать google таблицу», «список встреч». Возвращает до 10 имён с пометками; схему бери через tool_describe.',
+    parameters: z.object({ query: z.string().min(1).max(300), limit: z.number().int().min(1).max(30).optional() }).strict(),
+    execute: (input: any, ctx: any) => guard(() => doSearch(agentCaller(ctx), input.query, input.limit ?? 10)),
+  });
+  bb.agents.registerTool({
     name: 'tool_describe', description: 'По имени источника (например личный-помощник/github) — карточка: что это на самом деле, что разрешено и запрещено через каталог и почему, как попросить расширение. По полному имени инструмента — его схема.',
     parameters: z.object({ tool: z.string().min(3).max(400) }).strict(),
     execute: (input: any, ctx: any) => guard(() => doDescribe(agentCaller(ctx), input.tool)),
@@ -598,9 +603,9 @@ bb tools read-tools <источник> <tool,...>                отметит�
   };
   bb.agents.configure((ctx: any) => {
     const on = exposed.has('*') || exposed.has(ctx.project.id);
-    return on ? { tools: ['tool_search', 'tool_describe', 'tool_call', 'tool_run'], skills: ['tool-catalog'] } : { tools: [], skills: [] };
+    return on ? { tools: ['tool_search', 'catalog_search', 'tool_describe', 'tool_call', 'tool_run'], skills: ['tool-catalog'] } : { tools: [], skills: [] };
   });
-  bb.agents.contributeInstructions(() => 'Инструменты: вызывай напрямую то, что уже есть в сессии (MCP проекта, инструменты плагинов BB вроде image_generate). Чего нет — ищи в каталоге: `bb tools search <назначение>` → `bb tools describe <имя>` → `bb tools call <имя> --args \'{…}\'`; цепочку вызовов с большими промежуточными данными — `bb tools run --code \'…return итог\'` (Code Mode). Если в сессии есть tool_search/tool_describe/tool_call/tool_run — это тот же каталог. «Проектный: <проект>» работает только в своём проекте, «общий» — по выданному доступу.');
+  bb.agents.contributeInstructions(() => 'Инструменты: вызывай напрямую то, что уже есть в сессии (MCP проекта, инструменты плагинов BB вроде image_generate). Чего нет — ищи в каталоге: `bb tools search <назначение>` → `bb tools describe <имя>` → `bb tools call <имя> --args \'{…}\'`; цепочку вызовов с большими промежуточными данными — `bb tools run --code \'…return итог\'` (Code Mode). Если в сессии есть tool_search (в Codex — catalog_search)/tool_describe/tool_call/tool_run — это тот же каталог. «Проектный: <проект>» работает только в своём проекте, «общий» — по выданному доступу.');
 
   bb.background.service('discovery', {
     async start(signal: AbortSignal) {
