@@ -4,7 +4,7 @@ import { hostContract, rpcContract } from './contract.js';
 import { runCode, toValue } from './codemode.js';
 import {
   Caller, DEFAULT_POLICY, Grant, Policy, Source, Tool, access, callDecision, classifyError, isReadOnly, readKind,
-  parseToolRef, search, sourceId, statusOf, toolDoc, docsMarkdown,
+  parseToolRef, search, sourceId, statusOf, toolDoc, docsMarkdown, chatKey, parseChatGrant,
 } from './policy.js';
 
 /** First sentence of an MCP description, without Args/Returns blocks, at most 110 chars. */
@@ -220,12 +220,38 @@ export default function plugin(bb: any) {
     threadInfo.set(threadId, info);
     return info;
   }
+  // Grants by Telegram chat: the bridge says which chat and topic a thread (or its parent) talks to. Asked only while
+  // some grant names a chat; cached for 5 minutes. No bridge, an older bridge or an error — no chat, so a chat grant
+  // simply does not apply (closed by default).
+  const chatCache = new Map<string, { at: number; chat?: string }>();
+  async function chatOf(threadId?: string): Promise<string | undefined> {
+    if (!threadId || ![...policies.values()].some(p => p.grants.some(g => g.chats?.length))) return undefined;
+    const hit = chatCache.get(threadId);
+    if (hit && Date.now() - hit.at < 5 * 60_000) return hit.chat;
+    let chat: string | undefined;
+    try {
+      const { spawn } = await import('node:child_process');
+      const out = await new Promise<string>((resolve, reject) => {
+        const child = spawn(process.env.BB_CLI || 'bb', ['plugin', 'rpc', 'call', 'telegram-projects', 'conversationOf', '--input-file', '/dev/stdin', '--json'], { stdio: ['pipe', 'pipe', 'ignore'] });
+        let text = '';
+        const timer = setTimeout(() => child.kill(), 15_000);
+        child.stdout.on('data', d => { text += d; });
+        child.on('error', reject);
+        child.on('close', code => { clearTimeout(timer); code === 0 ? resolve(text) : reject(new Error('conversationOf failed')); });
+        child.stdin.end(JSON.stringify({ threadId }));
+      });
+      const value = JSON.parse(out || 'null');
+      chat = value && value.ok === false ? undefined : chatKey(value);
+    } catch (error) { bb.log.warn('tool-catalog conversationOf: ' + String(error)); }
+    chatCache.set(threadId, { at: Date.now(), chat });
+    return chat;
+  }
   async function callerFromThread(threadId: string | undefined, via: Caller['via']): Promise<Caller | null> {
     if (!threadId) return null;
     try {
       const detail = await bb.sdk.threads.get({ threadId });
       const projectId = detail.thread?.projectId ?? detail.projectId;
-      return projectId ? { projectId, threadId, via } : null;
+      return projectId ? { projectId, threadId, via, chat: await chatOf(threadId) } : null;
     } catch { return null; }
   }
   /** Already loaded natively in the caller's session (its engine reads this project's config on this host) — don't offer it twice. */
@@ -384,7 +410,7 @@ export default function plugin(bb: any) {
         id: s.id, project: s.projectName, host: s.hostName, server: s.server, file: s.file, transport: s.transport,
         scope: p.scope, status: await status(s), tools: s.tools?.length ?? 0, listedAt: s.listedAt ?? null,
         lastError: s.lastError ?? null, registeredBy: { project: s.projectName, host: s.hostName, file: s.file === 'mcp' ? '.mcp.json' : '.bb/tool-sources.json' },
-        grants: p.grants.map(g => ({ project: g.project, mode: g.mode, threads: g.threads ?? null, by: g.by })), strict: !!p.strict, disabled: !!p.disabled,
+        grants: p.grants.map(g => ({ project: g.project, mode: g.mode, threads: g.threads ?? null, chats: g.chats ?? null, by: g.by })), strict: !!p.strict, disabled: !!p.disabled,
       });
     }
     return rows;
@@ -465,8 +491,8 @@ bb tools docs <источник> [--json]   документация: назна
 bb tools refresh [<источник>|--all] перечитать конфиги и tools/list
 Администрирование (проект-администратор):
 bb tools share <источник> [--off]                        сделать общим / вернуть проектным
-bb tools grant <источник> --project <id|имя|*> [--read-only|--all] [--thread <id>]
-bb tools revoke <источник> --project <id|имя|*>
+bb tools grant <источник> --project <id|имя|*> [--read-only|--all] [--thread <id>] [--chat owner|person:<id>|group:<id>[:<тема>]]
+bb tools revoke <источник> --project <id|имя|*> [--chat …]
 bb tools strict <источник> [--off]                       вызов только через tool_call агента
 bb tools read-tools <источник> <tool,...>                отметить инструменты как читающие`;
 
@@ -499,10 +525,16 @@ bb tools read-tools <источник> <tool,...>                отметит�
             if (p.scope !== 'shared') return fail(`${s.id} — проектный источник. Сначала сделай его общим: bb tools share ${s.id}`);
             const project = await resolveProject(flag(rest, '--project') ?? '');
             const thread = flag(rest, '--thread');
-            const g: Grant = { project, mode: has(rest, '--all') ? 'all' : 'read', ...(thread ? { threads: [thread] } : {}), by: admin.threadId!, at: Date.now() };
-            p.grants = [...p.grants.filter(x => x.project !== project), g];
+            const chatText = flag(rest, '--chat');
+            const chat = chatText === undefined ? undefined : parseChatGrant(chatText);
+            if (chatText !== undefined && !chat) return fail('--chat: owner, person:<id>, group:<id> или group:<id>:<тема>');
+            const g: Grant = { project, mode: has(rest, '--all') ? 'all' : 'read', ...(thread ? { threads: [thread] } : {}), ...(chat ? { chats: [chat] } : {}), by: admin.threadId!, at: Date.now() };
+            p.grants = [...p.grants.filter(x => !(x.project === project && (x.chats?.[0] ?? '') === (chat ?? ''))), g];
           }
-          if (cmd === 'revoke') { const project = await resolveProject(flag(rest, '--project') ?? ''); p.grants = p.grants.filter(x => x.project !== project); }
+          if (cmd === 'revoke') {
+            const project = await resolveProject(flag(rest, '--project') ?? ''); const chat = flag(rest, '--chat');
+            p.grants = p.grants.filter(x => !(x.project === project && (chat === undefined || x.chats?.includes(chat))));
+          }
           if (cmd === 'strict') p.strict = !has(rest, '--off');
           if (cmd === 'read-tools') p.readTools = (rest[1] ?? '').split(',').map(x => x.trim()).filter(Boolean);
           await savePolicy(s.id, { ...p, ...stamp });
@@ -539,31 +571,31 @@ bb tools read-tools <источник> <tool,...>                отметит�
 
   // ---------- agent tools ----------
   const text = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value, null, 2));
-  const agentCaller = (ctx: any): Caller => ({ projectId: ctx.projectId, threadId: ctx.threadId, via: 'agent' });
+  const agentCaller = async (ctx: any): Promise<Caller> => ({ projectId: ctx.projectId, threadId: ctx.threadId, via: 'agent', chat: await chatOf(ctx.threadId) });
   const guard = async (fn: () => Promise<unknown>) => {
     try { return text(await fn()); } catch (error) { return { content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }], isError: true }; }
   };
   bb.agents.registerTool({
     name: 'tool_search', description: 'Найти внешний инструмент (MCP на любом хосте BB) по назначению: «прочитать google таблицу», «список встреч». Возвращает до 10 имён с пометками; схему бери через tool_describe.',
     parameters: z.object({ query: z.string().min(1).max(300), limit: z.number().int().min(1).max(30).optional() }).strict(),
-    execute: (input: any, ctx: any) => guard(() => doSearch(agentCaller(ctx), input.query, input.limit ?? 10)),
+    execute: (input: any, ctx: any) => guard(async () => doSearch(await agentCaller(ctx), input.query, input.limit ?? 10)),
   });
   bb.agents.registerTool({
     name: 'catalog_search', description: 'То же, что tool_search (имя для Codex, где tool_search занят встроенным инструментом). Найти внешний инструмент (MCP на любом хосте BB) по назначению: «прочитать google таблицу», «список встреч». Возвращает до 10 имён с пометками; схему бери через tool_describe.',
     parameters: z.object({ query: z.string().min(1).max(300), limit: z.number().int().min(1).max(30).optional() }).strict(),
-    execute: (input: any, ctx: any) => guard(() => doSearch(agentCaller(ctx), input.query, input.limit ?? 10)),
+    execute: (input: any, ctx: any) => guard(async () => doSearch(await agentCaller(ctx), input.query, input.limit ?? 10)),
   });
   bb.agents.registerTool({
     name: 'tool_describe', description: 'По имени источника (например личный-помощник/github) — карточка: что это на самом деле, что разрешено и запрещено через каталог и почему, как попросить расширение. По полному имени инструмента — его схема.',
     parameters: z.object({ tool: z.string().min(3).max(400) }).strict(),
-    execute: (input: any, ctx: any) => guard(() => doDescribe(agentCaller(ctx), input.tool)),
+    execute: (input: any, ctx: any) => guard(async () => doDescribe(await agentCaller(ctx), input.tool)),
   });
   bb.agents.registerTool({
     name: 'tool_call', description: 'Вызвать инструмент каталога на его хосте-владельце (секреты остаются там). Аргументы — по схеме из tool_describe.',
     parameters: z.object({ tool: z.string().min(3).max(400), arguments: z.record(z.string(), z.any()).default({}) }).strict(),
     async execute(input: any, ctx: any) {
       try {
-        const r = await doCall(agentCaller(ctx), input.tool, input.arguments ?? {});
+        const r = await doCall(await agentCaller(ctx), input.tool, input.arguments ?? {});
         const parts = r.content.filter((p: any) => p?.type === 'text' || p?.type === 'image');
         if (!parts.length && r.structuredContent !== undefined) parts.push({ type: 'text', text: JSON.stringify(r.structuredContent) });
         if (r.truncated) parts.push({ type: 'text', text: '[результат обрезан каталогом]' });
@@ -581,7 +613,7 @@ bb tools read-tools <источник> <tool,...>                отметит�
     parameters: z.object({ code: z.string().min(1).max(20_000) }).strict(),
     async execute(input: any, ctx: any) {
       try {
-        const r = await doRun(agentCaller(ctx), input.code, ctx.signal);
+        const r = await doRun(await agentCaller(ctx), input.code, ctx.signal);
         return { content: [{ type: 'text' as const, text: JSON.stringify(r, null, 2) }], isError: !r.ok };
       } catch (error) {
         return { content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }], isError: true };

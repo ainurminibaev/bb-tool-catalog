@@ -7,10 +7,35 @@ export type Source = {
   tools?: Tool[]; toolsHash?: string; docsUpdatedAt?: number; info?: { name?: string; title?: string; version?: string; instructions?: string; card?: { underlying?: string; allowed?: string[]; forbidden?: string[]; extend?: string } }; listedFingerprint?: string; listedAt?: number; lastError?: string; errorKind?: 'auth' | 'error';
   firstSeenAt: number; seenAt: number; removedAt?: number;
 };
-export type Grant = { project: string; mode: 'read' | 'all'; threads?: string[]; by: string; at: number };
+export type Grant = { project: string; mode: 'read' | 'all'; threads?: string[]; chats?: string[]; by: string; at: number };
 /** scope=project: only the owning project, grants impossible. scope=shared: owner + listed grants. */
 export type Policy = { scope: 'project' | 'shared'; grants: Grant[]; strict?: boolean; disabled?: boolean; readTools?: string[]; updatedBy?: string; updatedAt?: number };
-export type Caller = { projectId: string; threadId?: string; via: 'agent' | 'cli' | 'code' };
+export type Caller = { projectId: string; threadId?: string; via: 'agent' | 'cli' | 'code'; chat?: string };
+
+/**
+ * The Telegram conversation of a thread, as the bridge's conversationOf reports it (the thread or its parent):
+ * "owner" — the owner's own chat with the bot; "group:<chat>:<topic>" (topic 0 — General or no topics);
+ * "person:<id>" — one person's private chat. Undefined — not a Telegram conversation.
+ */
+export function chatKey(c: { kind: string; chatId: number; topicId?: number } | null | undefined): string | undefined {
+  if (!c) return undefined;
+  if (c.kind === 'owner') return 'owner';
+  if (c.kind === 'group') return `group:${c.chatId}:${c.topicId ?? 0}`;
+  if (c.kind === 'person') return `person:${c.chatId}`;
+  return undefined;
+}
+
+/** A grant names "owner", "person:<id>", a whole group "group:<chat>" or one topic "group:<chat>:<topic>". */
+export function parseChatGrant(text: string): string | null {
+  const t = text.trim();
+  return /^(owner|person:\d+|group:-\d+(:\d+)?)$/.test(t) ? t : null;
+}
+
+export function chatMatches(grant: string, caller?: string): boolean {
+  if (!caller) return false;
+  if (grant === caller) return true;
+  return /^group:-\d+$/.test(grant) && caller.startsWith(grant + ':');
+}
 export type Status = 'ok' | 'offline' | 'stale' | 'auth' | 'error' | 'removed' | 'unlisted';
 
 export const DEFAULT_POLICY: Policy = { scope: 'project', grants: [] };
@@ -41,6 +66,7 @@ export function access(source: Source, policy: Policy, caller: Caller): 'read' |
   for (const g of policy.grants) {
     if (g.project !== '*' && g.project !== caller.projectId) continue;
     if (g.threads?.length && (!caller.threadId || !g.threads.includes(caller.threadId))) continue;
+    if (g.chats?.length && !g.chats.some(c => chatMatches(c, caller.chat))) continue;
     if (g.mode === 'all') return 'all';
     best = 'read';
   }

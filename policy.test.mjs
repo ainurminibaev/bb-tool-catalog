@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, callDecision, parseToolRef, search, sourceId, statusOf, classifyError } from './policy.ts';
+import { access, callDecision, parseToolRef, search, sourceId, statusOf, classifyError, chatKey, chatMatches, parseChatGrant } from './policy.ts';
 import { expand, truncateContent, transportOf, fingerprint } from './mcpconfig.ts';
 
 const src = (over = {}) => ({ id: 'личный-помощник/google-sheets', projectId: 'P_OWNER', projectName: 'Личный помощник', hostId: 'H_TRU', hostName: 'Tru', path: '/x', server: 'google-sheets', file: 'mcp', transport: 'stdio', fingerprint: 'f1', listedFingerprint: 'f1', listedAt: Date.now(), firstSeenAt: 0, seenAt: 0, tools: [], ...over });
@@ -22,6 +22,28 @@ test('shared source: grants, wildcard, thread restriction, disabled', () => {
   assert.equal(access(src(), p, caller('P_B', 'agent', 'T9')), 'all');
   assert.equal(access(src(), { scope: 'shared', grants: [{ project: '*', mode: 'read', by: 't', at: 0 }] }, caller('P_Z')), 'read');
   assert.equal(access(src(), { ...p, disabled: true }, caller('P_OWNER')), null);
+});
+
+test('grant by Telegram chat: owner only, whole group or one topic; no chat — closed', () => {
+  const p = { scope: 'shared', grants: [
+    { project: '*', mode: 'read', chats: ['owner'], by: 't', at: 0 },
+    { project: '*', mode: 'read', chats: ['group:-1001'], by: 't', at: 0 },
+    { project: '*', mode: 'read', chats: ['group:-1002:7'], by: 't', at: 0 }] };
+  const at = chat => ({ projectId: 'P_DM', threadId: 'T5', via: 'agent', chat });
+  assert.equal(access(src(), p, at('owner')), 'read');
+  assert.equal(access(src(), p, at('person:42')), null, 'another person in the same DM project');
+  assert.equal(access(src(), p, at(undefined)), null, 'bridge did not answer');
+  assert.equal(access(src(), p, at('group:-1001:0')), 'read');
+  assert.equal(access(src(), p, at('group:-1001:15')), 'read', 'every topic of a granted group');
+  assert.equal(access(src(), p, at('group:-1002:7')), 'read');
+  assert.equal(access(src(), p, at('group:-1002:8')), null, 'another topic');
+  assert.equal(access(src(), p, at('group:-10011:0')), null, 'a group id is not a prefix match');
+  assert.equal(chatKey({ kind: 'group', chatId: -1001, topicId: 0 }), 'group:-1001:0');
+  assert.equal(chatKey({ kind: 'person', chatId: 42, topicId: 0 }), 'person:42');
+  assert.equal(chatKey(null), undefined);
+  assert.equal(parseChatGrant('group:-1001:7'), 'group:-1001:7');
+  for (const bad of ['group:1001', 'person:x', 'all', 'owner;rm', '']) assert.equal(parseChatGrant(bad), null, bad);
+  assert.equal(chatMatches('owner', 'owner'), true);
 });
 
 test('read-only grant allows readOnly tools only; readTools override; strict blocks CLI', () => {
