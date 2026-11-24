@@ -487,6 +487,7 @@ bb tools describe <имя>             схема одного инструме�
 bb tools call <имя> --args '<json>' вызвать (выполняется на хосте-владельце)
 bb tools run --code '<js>'          Code Mode: цепочка вызовов, в ответ — только итог
 bb tools sources [--json]           реестр источников и статусы
+bb tools whoami [--json]            есть ли у этого разговора инструменты каталога и почему
 bb tools docs <источник> [--json]   документация: назначение, поля, примеры, ответ
 bb tools refresh [<источник>|--all] перечитать конфиги и tools/list
 Администрирование (проект-администратор):
@@ -559,6 +560,20 @@ bb tools read-tools <источник> <tool,...>                отметит�
           const r = await doRun(caller, code, ctx.signal);
           return { exitCode: r.ok ? 0 : 2, stdout: JSON.stringify(r, null, 2) + '\n' };
         }
+        if (cmd === 'whoami') {
+          // Why a conversation has (or lacks) the catalog tools: plugin tools reach a provider session when it starts.
+          const detail = await bb.sdk.threads.get({ threadId: caller.threadId }).catch(() => null);
+          const created = Date.parse(detail?.thread?.createdAt ?? detail?.createdAt ?? '') || 0;
+          const since = exposedSince.get(caller.projectId) ?? exposedSince.get('*');
+          const mounted = exposed.has('*') || exposed.has(caller.projectId);
+          const visible = (await visibleEntries(caller)).length;
+          const info = { project: caller.projectId, thread: caller.threadId, chat: caller.chat ?? null, mounted,
+            mountedSince: since ? new Date(since).toISOString() : null, threadCreated: created ? new Date(created).toISOString() : null, visibleTools: visible };
+          const hint = !mounted ? 'Проекту ничего не выдано и в нём нет .bb/tool-sources.json: инструментов каталога у его разговоров нет.'
+            : created && since && created < since ? 'Разговор начат раньше, чем проект получил инструменты каталога (или раньше перезапуска плагина): если его сессия с тех пор не начиналась заново, инструментов в ней нет. Начни новую сессию (новый тред или смена модели); пока — bb tools search/describe/call.'
+            : 'Инструменты каталога выдаются этому проекту; в сессии, начатой после ' + (info.mountedSince ?? 'запуска плагина') + ', они есть (в Codex поиск называется catalog_search).';
+          return ok(has(rest, '--json') ? JSON.stringify({ ...info, hint }, null, 2) : `${hint}\n${JSON.stringify(info)}`);
+        }
         if (cmd === 'sources') {
           const rows = await summary(caller);
           if (has(rest, '--json')) return ok(JSON.stringify(rows, null, 2));
@@ -623,6 +638,8 @@ bb tools read-tools <источник> <tool,...>                отметит�
 
   // Mount the three meta-tools only in projects that can see something beyond their own native MCP.
   let exposed = new Set<string>();
+  // When each project started getting the catalog tools (this plugin run): a session started earlier does not have them.
+  const exposedSince = new Map<string, number>();
   const recomputeExposure = () => {
     const next = new Set<string>();
     for (const s of sources.values()) {
@@ -631,6 +648,8 @@ bb tools read-tools <источник> <tool,...>                отметит�
       if (s.file === 'catalog') next.add(s.projectId);
       if (p.scope === 'shared' && !p.disabled) for (const g of p.grants) next.add(g.project);
     }
+    for (const id of next) if (!exposedSince.has(id)) exposedSince.set(id, Date.now());
+    for (const id of [...exposedSince.keys()]) if (!next.has(id)) exposedSince.delete(id);
     exposed = next;
   };
   bb.agents.configure((ctx: any) => {

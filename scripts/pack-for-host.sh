@@ -36,6 +36,14 @@ tar -czf "$out/$name" -C "$stage" .
 # The check: a fresh unpack builds offline.
 check=$(mktemp -d "${TMPDIR:-/tmp}/tool-catalog-check.XXXXXX")
 tar -xzf "$out/$name" -C "$check"
+# Every file the manifest names must be in the archive (the stand's «manifest points at a missing file»).
+(cd "$check" && node -e '
+  const fs = require("fs"); const m = require("./package.json").bb; const missing = [];
+  for (const k of ["server", "app", "host"]) if (m[k] && !fs.existsSync(m[k])) missing.push(k + ": " + m[k]);
+  for (const d of m.skills ?? []) if (!fs.existsSync(d)) missing.push("skills: " + d);
+  for (const d of ["node_modules/zod", "node_modules/@modelcontextprotocol/sdk", "node_modules/smol-toml"]) if (!fs.existsSync(d)) missing.push(d);
+  if (missing.length) { console.error("missing in the archive: " + missing.join(", ")); process.exit(1); }') \
+  || { rm -rf "$check"; exit 1; }
 (cd "$check" && rm -rf dist && npm_config_offline=true bb plugin build . >/dev/null) || { rm -rf "$check"; echo "the archive does not build" >&2; exit 1; }
 rm -rf "$check"
 (cd "$out" && sha256sum "$name" > "$name.sha256")
