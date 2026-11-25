@@ -147,7 +147,7 @@ export default experimental_defineHostEntry({
         release(false);
         const v: any = pooled.client.getServerVersion() ?? {};
         const instructions = pooled.client.getInstructions();
-        return { tools, fingerprint: pooled.fp, info: { name: v.name, title: v.title, version: v.version, instructions: instructions ? String(instructions).slice(0, 4000) : undefined, card: raw.card } };
+        return { tools, fingerprint: pooled.fp, info: { name: v.name, title: v.title, version: v.version, instructions: raw.description ? String(raw.description).slice(0, 4000) : instructions ? String(instructions).slice(0, 4000) : undefined, card: raw.card } };
       } catch (error) { release(true); throw describeError(error, pooled); }
     },
     async call({ path, server, file, tool, arguments: args, maxBytes }) {

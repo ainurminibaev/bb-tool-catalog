@@ -46,6 +46,16 @@ test('grant by Telegram chat: owner only, whole group or one topic; no chat — 
   assert.equal(chatMatches('owner', 'owner'), true);
 });
 
+test('a source described in Russian is found by its description, tools in English', () => {
+  const kb = src({ id: 'знания/knowledge-owner', server: 'knowledge-owner', projectName: 'Знания организации',
+    info: { instructions: 'Поиск по знаниям организации: документы Диска, база знаний команды. Только чтение.' } });
+  const query = { name: 'query', description: 'Search the knowledge base using a query document of lex/vec/hyde searches' };
+  const other = { source: src(), tool: read };
+  const hits = search([{ source: kb, tool: query }, other], 'знания документы', 5);
+  assert.equal(hits[0]?.ref, 'знания/knowledge-owner.query');
+  assert.equal(search([{ source: kb, tool: query }], 'документам', 5).length, 1, 'stems: документам ~ документы');
+});
+
 test('read-only grant allows readOnly tools only; readTools override; strict blocks CLI', () => {
   const p = { scope: 'shared', grants: [{ project: 'P_A', mode: 'read', by: 't', at: 0 }] };
   assert.equal(callDecision(src(), p, read, caller('P_A')).ok, true);

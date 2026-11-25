@@ -175,12 +175,15 @@ export function search(entries: { source: Source; tool: Tool }[], query: string,
     const name = tool.name.toLowerCase();
     const where = `${source.server} ${source.projectName}`.toLowerCase();
     const desc = (tool.description ?? '').toLowerCase();
+    // What the source is, in the owner's words (description in the catalog file) or the server's: «знания организации».
+    const about = String(source.info?.instructions ?? '').slice(0, 600).toLowerCase();
     let score = 0, matched = 0;
     for (const alts of terms) {
       let best = 0;
       for (const a of alts) best = Math.max(best, name.includes(a) ? 3 : where.includes(a) || translit(where).includes(a) ? 2 : desc.includes(a) ? 1 : 0);
       if (!best && wordScore(alts, where) === 1) best = 2;
       else if (!best && wordScore(alts, name) === 1) best = 1;
+      else if (!best && about && (alts.some(x => about.includes(x)) || wordScore(alts, about) === 1)) best = 1;
       if (best) matched++;
       score += best;
     }
