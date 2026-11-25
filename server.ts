@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { hostContract, rpcContract } from './contract.js';
 import { runCode, toValue } from './codemode.js';
+import { MachineRow, machineRow, machinesText } from './machines.js';
 import {
   Caller, DEFAULT_POLICY, Grant, Policy, Source, Tool, access, callDecision, classifyError, isReadOnly, readKind,
   parseToolRef, search, sourceId, statusOf, toolDoc, docsMarkdown, chatKey, parseChatGrant, conversationKey,
@@ -18,6 +19,10 @@ function shortDescription(text?: string) {
 
 const SCOPE_LABEL = { project: 'проектный', shared: 'общий' } as const;
 const STATUS_LABEL: Record<string, string> = { ok: 'в порядке', offline: 'офлайн', stale: 'устарело', auth: 'нужен вход', error: 'ошибка', removed: 'удалён', unlisted: 'не прочитан' };
+
+const MACHINE_TOOL_ABOUT = 'Состояние машин этого BB: какие на связи, когда были на связи, отвечают ли на команды и, для машин с экраном, '
+  + 'спит ли экран и заблокирован ли вход. Смотри перед работой на другой машине и в начале расписания; не на связи или экран спит — '
+  + 'скажи это и предложи, что сделать, а не обещай. Без аргументов, отвечает за секунды.';
 
 export default function plugin(bb: any) {
   const settings = bb.settings.define({
@@ -51,9 +56,31 @@ export default function plugin(bb: any) {
         const tools = (p.capabilities ?? []).filter((c: any) => c.kind === 'agent-tool').map((c: any) => ({ name: c.id, description: c.detail ?? '', annotations: {} }));
         return tools.length ? { id: `bb/${p.id}`, projectId: '', projectName: 'Плагины BB', hostId: '', hostName: 'BB', path: '', server: p.name ?? p.id, file: 'bbplugin', transport: 'bb', fingerprint: '', tools, info: { instructions: p.description }, listedAt: now, listedFingerprint: '', firstSeenAt: now, seenAt: now } as Source : null;
       }).filter(Boolean) as Source[];
+      const at = Date.now();
+      pluginSources.push({ id: 'bb/машины', projectId: '', projectName: 'Плагины BB', hostId: '', hostName: 'BB', path: '', server: 'Состояние машин',
+        file: 'bbplugin', transport: 'bb', fingerprint: '', tools: [{ name: 'machine_status', description: MACHINE_TOOL_ABOUT, annotations: { readOnlyHint: true } }],
+        info: { instructions: MACHINE_TOOL_ABOUT }, listedAt: at, listedFingerprint: '', firstSeenAt: at, seenAt: at } as Source);
     } catch (error) { bb.log.warn('tool-catalog plugin index: ' + String(error)); }
   }
   const connected = (hostId: string) => !!hostState.get(hostId)?.connected;
+
+  // ---------- С104: machine state ----------
+  // BB's own list of machines (on line, last seen) plus a quick look on each machine on line (display, lock).
+  let machinesCache: { at: number; rows: MachineRow[] } | null = null;
+  async function machinesStatus(): Promise<MachineRow[]> {
+    if (machinesCache && Date.now() - machinesCache.at < 20_000) return machinesCache.rows;
+    const hosts: any[] = await refreshHosts();
+    const rows = await Promise.all(hosts.map(async h => {
+      let probe: any = null;
+      if (h.status === 'connected') {
+        try { probe = await host.call('probe', {}, { hostId: h.id, timeoutMs: 6_000 }); }
+        catch (error) { probe = /time|abort/i.test(String(error)) ? 'timeout' : 'error'; bb.log.warn(`tool-catalog probe ${h.name}: ${String(error)}`); }
+      }
+      return machineRow({ id: h.id, name: h.name, status: h.status, lastSeenAt: h.lastSeenAt ?? h.lastSeen ?? null }, probe);
+    }));
+    machinesCache = { at: Date.now(), rows };
+    return rows;
+  }
 
   async function load() {
     for (const key of await kv.list('source:')) {
@@ -499,6 +526,7 @@ bb tools call <имя> --args '<json>' вызвать (выполняется н
 bb tools run --code '<js>'          Code Mode: цепочка вызовов, в ответ — только итог
 bb tools sources [--json]           реестр источников и статусы
 bb tools whoami [--json]            есть ли у этого разговора инструменты каталога и почему
+bb tools machines [--json]          какие машины на связи, спит ли экран — перед работой на другой машине
 bb tools docs <источник> [--json]   документация: назначение, поля, примеры, ответ
 bb tools refresh [<источник>|--all] перечитать конфиги и tools/list
 Администрирование (проект-администратор):
@@ -552,6 +580,10 @@ bb tools read-tools <источник> <tool,...>                отметит�
           await savePolicy(s.id, { ...p, ...stamp });
           if (p.scope === 'shared' && !s.listedAt) await listTools(s);
           return ok(`${s.id}: ${SCOPE_LABEL[p.scope]}; доступ: ${p.grants.map(g => `${g.project}=${g.mode}`).join(', ') || 'только проект-владелец'}${p.strict ? '; строгий' : ''}. Новые инструменты агента появятся в тредах со следующего запуска сессии.`);
+        }
+        if (cmd === 'machines') {  // no thread needed: scripts and schedules ask too
+          const rows = await machinesStatus();
+          return ok(has(rest, '--json') ? JSON.stringify(rows, null, 2) : machinesText(rows));
         }
         const caller = await callerFromThread(ctx.threadId, 'cli');
         if (!caller) return fail('Каталог доступен из треда BB (нужен BB_THREAD_ID).');
@@ -635,6 +667,15 @@ bb tools read-tools <источник> <tool,...>                отметит�
   });
 
   bb.agents.registerTool({
+    name: 'machine_status',
+    description: MACHINE_TOOL_ABOUT,
+    parameters: z.object({}).strict(),
+    async execute() {
+      try { const rows = await machinesStatus(); return machinesText(rows) + '\n\n' + JSON.stringify(rows); }
+      catch (error) { return { content: [{ type: 'text' as const, text: String(error instanceof Error ? error.message : error) }], isError: true }; }
+    },
+  });
+  bb.agents.registerTool({
     name: 'tool_run',
     description: 'Code Mode: выполнить async JS, который вызывает инструменты каталога (await tools.call(имя, args), tools.search(q), tools.describe(имя)) и возвращает итог через return. Промежуточные данные не попадают в контекст; доступы те же, что у tool_call. Для цепочек из нескольких вызовов и фильтрации больших ответов.',
     parameters: z.object({ code: z.string().min(1).max(20_000) }).strict(),
@@ -666,7 +707,8 @@ bb tools read-tools <источник> <tool,...>                отметит�
   };
   bb.agents.configure((ctx: any) => {
     const on = exposed.has('*') || exposed.has(ctx.project.id);
-    return on ? { tools: ['tool_search', 'catalog_search', 'tool_describe', 'tool_call', 'tool_run'], skills: ['tool-catalog'] } : { tools: [], skills: [] };
+    // machine_status: every conversation and schedule of this BB (С104); the rest — where the catalog has something.
+    return on ? { tools: ['tool_search', 'catalog_search', 'tool_describe', 'tool_call', 'tool_run', 'machine_status'], skills: ['tool-catalog'] } : { tools: ['machine_status'], skills: [] };
   });
   bb.agents.contributeInstructions(() => 'Инструменты: вызывай напрямую то, что уже есть в сессии (MCP проекта, инструменты плагинов BB вроде image_generate). Чего нет — ищи в каталоге: `bb tools search <назначение>` → `bb tools describe <имя>` → `bb tools call <имя> --args \'{…}\'`; цепочку вызовов с большими промежуточными данными — `bb tools run --code \'…return итог\'` (Code Mode). Если в сессии есть tool_search (в Codex — catalog_search)/tool_describe/tool_call/tool_run — это тот же каталог. «Проектный: <проект>» работает только в своём проекте, «общий» — по выданному доступу. Вопрос о делах своей организации (как у нас принято, кто отвечает, где лежит документ, что решили, какой срок) — сначала найди в каталоге поиск знаний: `catalog_search знания` / `bb tools search знания`, затем его query.');
 

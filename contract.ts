@@ -28,6 +28,12 @@ export const hostContract = defineRpcContract({
     input: z.object({ path, server, file: z.enum(['mcp', 'catalog', 'codex']) }).strict(),
     output: z.object({ tools: z.array(toolShape), fingerprint: z.string(), info: z.object({ name: z.string().optional(), title: z.string().optional(), version: z.string().optional(), instructions: z.string().optional(), card: z.any().optional() }).optional() }),
   },
+  // С104: a quick read-only look at the machine itself — platform, and for a Mac whether the display sleeps and the
+  // login is locked (CoreGraphics through osascript JXA; no application is scripted, no permission is asked).
+  probe: {
+    input: z.object({}).strict(),
+    output: z.object({ platform: z.string(), screen: z.any().optional(), uptimeSec: z.number().optional(), checkedMs: z.number().optional() }),
+  },
   call: {
     input: z.object({ path, server, file: z.enum(['mcp', 'catalog', 'codex']), tool: z.string().min(1), arguments: z.record(z.string(), z.any()), maxBytes: z.number().int().positive().max(4_000_000) }).strict(),
     output: z.object({ content: z.array(z.any()), structuredContent: z.any().optional(), isError: z.boolean(), truncated: z.boolean() }),

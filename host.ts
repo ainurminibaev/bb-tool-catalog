@@ -8,6 +8,7 @@ import { constants as fsConst } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { hostContract } from './contract.js';
+import { parseIoregLock, parseMacScreen } from './machines.js';
 import { CONFIG_FILES, ConfigFile, ServerConfig, applyFixedArgs, buildArgv, expandConfig, parseDotenv, fingerprint, parseCodexConfig, hideFixedArgs, parseConfig, transportOf, truncateContent } from './mcpconfig.js';
 
 const IDLE_MS = 180_000;
@@ -107,6 +108,20 @@ function describeError(error: unknown, pooled?: Pooled) {
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
+    async probe() {
+      const started = Date.now();
+      const os = await import('node:os');
+      const run = (file: string, args: string[]) => new Promise<string>(resolve =>
+        execFile(file, args, { timeout: 3000, maxBuffer: 1 << 20, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } }, (e, out) => resolve(e ? '' : String(out))));
+      let screen: any = null;
+      if (process.platform === 'darwin') {
+        const jxa = "ObjC.import('CoreGraphics');var s={};try{s=ObjC.deepUnwrap(ObjC.castRefToObject($.CGSessionCopyCurrentDictionary()))||{}}catch(e){}"
+          + "('kCGSSessionUserNameKey' in s)?JSON.stringify({asleep:!!$.CGDisplayIsAsleep($.CGMainDisplayID()),locked:!!s.CGSSessionScreenIsLocked,user:s.kCGSSessionOnConsoleKey!==false}):'null'";
+        screen = parseMacScreen(await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa]));
+        if (!screen) { const locked = parseIoregLock(await run('/usr/sbin/ioreg', ['-n', 'Root', '-d1'])); screen = locked === undefined ? undefined : { locked }; }
+      }
+      return { platform: process.platform, ...(screen === undefined ? {} : { screen }), uptimeSec: Math.round(os.uptime()), checkedMs: Date.now() - started };
+    },
     async scan({ path }) {
       // One entry per server name. The config used for calls: the catalog file (explicit override), else .mcp.json, else Codex.
       // `native` tells which engines already load it in this project by themselves.
