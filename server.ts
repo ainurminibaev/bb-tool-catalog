@@ -4,7 +4,7 @@ import { hostContract, rpcContract } from './contract.js';
 import { runCode, toValue } from './codemode.js';
 import {
   Caller, DEFAULT_POLICY, Grant, Policy, Source, Tool, access, callDecision, classifyError, isReadOnly, readKind,
-  parseToolRef, search, sourceId, statusOf, toolDoc, docsMarkdown, chatKey, parseChatGrant,
+  parseToolRef, search, sourceId, statusOf, toolDoc, docsMarkdown, chatKey, parseChatGrant, conversationKey,
 } from './policy.js';
 
 /** First sentence of an MCP description, without Args/Returns blocks, at most 110 chars. */
@@ -223,27 +223,38 @@ export default function plugin(bb: any) {
   // Grants by Telegram chat: the bridge says which chat and topic a thread (or its parent) talks to. Asked only while
   // some grant names a chat; cached for 5 minutes. No bridge, an older bridge or an error — no chat, so a chat grant
   // simply does not apply (closed by default).
-  const chatCache = new Map<string, { at: number; chat?: string }>();
-  async function chatOf(threadId?: string): Promise<string | undefined> {
-    if (!threadId || ![...policies.values()].some(p => p.grants.some(g => g.chats?.length))) return undefined;
+  const chatCache = new Map<string, { at: number; chat?: string; error?: string }>();
+  async function chatOf(threadId?: string, force = false): Promise<string | undefined> {
+    if (!threadId || (!force && ![...policies.values()].some(p => p.grants.some(g => g.chats?.length)))) return undefined;
     const hit = chatCache.get(threadId);
     if (hit && Date.now() - hit.at < 5 * 60_000) return hit.chat;
-    let chat: string | undefined;
+    let chat: string | undefined, why: string | undefined;
     try {
-      const { spawn } = await import('node:child_process');
-      const out = await new Promise<string>((resolve, reject) => {
-        const child = spawn(process.env.BB_CLI || 'bb', ['plugin', 'rpc', 'call', 'telegram-projects', 'conversationOf', '--input-file', '/dev/stdin', '--json'], { stdio: ['pipe', 'pipe', 'ignore'] });
-        let text = '';
-        const timer = setTimeout(() => child.kill(), 15_000);
-        child.stdout.on('data', d => { text += d; });
-        child.on('error', reject);
-        child.on('close', code => { clearTimeout(timer); code === 0 ? resolve(text) : reject(new Error('conversationOf failed')); });
-        child.stdin.end(JSON.stringify({ threadId }));
+      // The SDK's plugin-to-plugin call: no CLI, no environment of a child process, the answer checked by its schema.
+      const answer = await bb.sdk.plugins.callRpc({
+        pluginId: 'telegram-projects', method: 'conversationOf', input: { threadId },
+        outputSchema: z.object({ kind: z.enum(['owner', 'group', 'person']), chatId: z.number(), topicId: z.number() }).nullable(),
       });
-      const value = JSON.parse(out || 'null');
-      chat = value && value.ok === false ? undefined : chatKey(value);
-    } catch (error) { bb.log.warn('tool-catalog conversationOf: ' + String(error)); }
-    chatCache.set(threadId, { at: Date.now(), chat });
+      chat = conversationKey(answer);
+    } catch (error) {
+      why = 'rpc: ' + String(error).slice(0, 300);
+      bb.log.warn('tool-catalog conversationOf (rpc): ' + String(error));
+      try {  // an older BB without plugins.callRpc: the same call through the CLI
+        const { spawn } = await import('node:child_process');
+        const out = await new Promise<string>((resolve, reject) => {
+          const child = spawn(process.env.BB_CLI || 'bb', ['plugin', 'rpc', 'call', 'telegram-projects', 'conversationOf', '--input-file', '/dev/stdin', '--json'], { stdio: ['pipe', 'pipe', 'pipe'] });
+          let text = '', err = '';
+          const timer = setTimeout(() => child.kill(), 15_000);
+          child.stdout.on('data', d => { text += d; });
+          child.stderr.on('data', d => { err += d; });
+          child.on('error', reject);
+          child.on('close', code => { clearTimeout(timer); code === 0 ? resolve(text) : reject(new Error(`conversationOf via CLI: exit ${code} ${err.slice(0, 200)}`)); });
+          child.stdin.end(JSON.stringify({ threadId }));
+        });
+        chat = conversationKey(out);
+      } catch (cliError) { why += '; cli: ' + String(cliError).slice(0, 300); bb.log.warn('tool-catalog conversationOf (cli): ' + String(cliError)); }
+    }
+    chatCache.set(threadId, { at: Date.now(), chat, error: chat ? undefined : why });
     return chat;
   }
   async function callerFromThread(threadId: string | undefined, via: Caller['via']): Promise<Caller | null> {
@@ -567,7 +578,8 @@ bb tools read-tools <источник> <tool,...>                отметит�
           const since = exposedSince.get(caller.projectId) ?? exposedSince.get('*');
           const mounted = exposed.has('*') || exposed.has(caller.projectId);
           const visible = (await visibleEntries(caller)).length;
-          const info = { project: caller.projectId, thread: caller.threadId, chat: caller.chat ?? null, mounted,
+          const chat = caller.chat ?? await chatOf(caller.threadId, true);
+          const info = { project: caller.projectId, thread: caller.threadId, chat: chat ?? null, chatError: (!chat && caller.threadId && chatCache.get(caller.threadId)?.error) || null, mounted,
             mountedSince: since ? new Date(since).toISOString() : null, threadCreated: created ? new Date(created).toISOString() : null, visibleTools: visible };
           const hint = !mounted ? 'Проекту ничего не выдано и в нём нет .bb/tool-sources.json: инструментов каталога у его разговоров нет.'
             : created && since && created < since ? 'Разговор начат раньше, чем проект получил инструменты каталога (или раньше перезапуска плагина): если его сессия с тех пор не начиналась заново, инструментов в ней нет. Начни новую сессию (новый тред или смена модели); пока — bb tools search/describe/call.'

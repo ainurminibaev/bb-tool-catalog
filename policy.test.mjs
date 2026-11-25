@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, callDecision, parseToolRef, search, sourceId, statusOf, classifyError, chatKey, chatMatches, parseChatGrant } from './policy.ts';
+import { access, callDecision, parseToolRef, search, sourceId, statusOf, classifyError, chatKey, chatMatches, parseChatGrant, conversationKey } from './policy.ts';
 import { expand, truncateContent, transportOf, fingerprint } from './mcpconfig.ts';
 
 const src = (over = {}) => ({ id: 'личный-помощник/google-sheets', projectId: 'P_OWNER', projectName: 'Личный помощник', hostId: 'H_TRU', hostName: 'Tru', path: '/x', server: 'google-sheets', file: 'mcp', transport: 'stdio', fingerprint: 'f1', listedFingerprint: 'f1', listedAt: Date.now(), firstSeenAt: 0, seenAt: 0, tools: [], ...over });
@@ -54,6 +54,18 @@ test('a source described in Russian is found by its description, tools in Englis
   const hits = search([{ source: kb, tool: query }, other], 'знания документы', 5);
   assert.equal(hits[0]?.ref, 'знания/knowledge-owner.query');
   assert.equal(search([{ source: kb, tool: query }], 'документам', 5).length, 1, 'stems: документам ~ документы');
+});
+
+test('the bridge answer to conversationOf: owner, group topic, person; wrapped or as text; nothing else', () => {
+  assert.equal(conversationKey({ kind: 'owner', chatId: 5550001, topicId: 0 }), 'owner');
+  assert.equal(conversationKey({ kind: 'group', chatId: -1009990001, topicId: 556 }), 'group:-1009990001:556');
+  assert.equal(conversationKey({ kind: 'group', chatId: -1009990001, topicId: 0 }), 'group:-1009990001:0');
+  assert.equal(conversationKey({ kind: 'person', chatId: 4242, topicId: 0 }), 'person:4242');
+  assert.equal(conversationKey('{"kind":"owner","chatId":5550001,"topicId":0}'), 'owner', 'CLI text');
+  assert.equal(conversationKey({ ok: true, result: { kind: 'group', chatId: -1001, topicId: 7 } }), 'group:-1001:7', 'envelope');
+  assert.equal(conversationKey('{"ok":true,"output":{"kind":"person","chatId":42,"topicId":0}}'), 'person:42');
+  for (const bad of [null, 'null', '', 'x', { ok: false, error: {} }, { kind: 'channel', chatId: 1, topicId: 0 }, { kind: 'group', chatId: 'x', topicId: 0 }])
+    assert.equal(conversationKey(bad), undefined, JSON.stringify(bad));
 });
 
 test('read-only grant allows readOnly tools only; readTools override; strict blocks CLI', () => {

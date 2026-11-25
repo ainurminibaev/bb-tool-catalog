@@ -25,6 +25,28 @@ export function chatKey(c: { kind: string; chatId: number; topicId?: number } | 
   return undefined;
 }
 
+/**
+ * The bridge's answer to conversationOf, however it arrives: the object itself ({kind, chatId, topicId}), wrapped by
+ * an RPC envelope ({ok, result|output|value|data}), or as JSON text. Anything else — no chat.
+ */
+export function conversationKey(answer: unknown): string | undefined {
+  let v: any = answer;
+  for (let i = 0; i < 3; i++) {
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch { return undefined; } continue; }
+    if (v && typeof v === 'object' && !('kind' in v)) {
+      if (v.ok === false) return undefined;
+      const inner = v.result ?? v.output ?? v.value ?? v.data;
+      if (inner === undefined) return undefined;
+      v = inner; continue;
+    }
+    break;
+  }
+  if (!v || typeof v !== 'object' || !['owner', 'group', 'person'].includes(v.kind)) return undefined;
+  const chatId = Number(v.chatId), topicId = Number(v.topicId ?? 0);
+  if (!Number.isSafeInteger(chatId) || !Number.isSafeInteger(topicId)) return undefined;
+  return chatKey({ kind: v.kind, chatId, topicId });
+}
+
 /** A grant names "owner", "person:<id>", a whole group "group:<chat>" or one topic "group:<chat>:<topic>". */
 export function parseChatGrant(text: string): string | null {
   const t = text.trim();
