@@ -30,6 +30,6 @@
   },
   "scripts": {
     "build": "bb plugin build .",
-    "test": "node --test policy.test.mjs codemode.test.mjs host.test.mjs machines.test.mjs"
+    "test": "node --test policy.test.mjs codemode.test.mjs host.test.mjs machines.test.mjs platform-tools.test.mjs"
   }
 }

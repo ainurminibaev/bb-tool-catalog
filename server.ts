@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { hostContract, rpcContract } from './contract.js';
 import { runCode, toValue } from './codemode.js';
+import { platformRef, platformSource, platformToolName, platformTools } from './platform-tools.js';
 import { MachineRow, machineRow, machinesText } from './machines.js';
 import {
   Caller, DEFAULT_POLICY, Grant, Policy, Source, Tool, access, callDecision, classifyError, isReadOnly, readKind,
@@ -33,6 +34,7 @@ export default function plugin(bb: any) {
     ignoreServers: { type: 'string', label: 'Agent utility servers not to catalogue (JSON array of names)', default: '["context-mode"]' },
     notifyThread: { type: 'string', label: 'Thread to ask about new sources (empty = personal assistant owner thread)', default: '' },
   });
+  const platform = platformTools(bb.sdk.plugins);
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const kv = bb.storage.kv;
   const sources = new Map<string, Source>();
@@ -47,10 +49,12 @@ export default function plugin(bb: any) {
   };
   // BB plugin agent tools: index only (they are already in every session); refreshed with discovery.
   let pluginSources: Source[] = [];
+  let platformInstalled = false;
   async function indexPlugins() {
     try {
       const res: any = await bb.sdk.plugins.list();
       const list: any[] = Array.isArray(res) ? res : res?.plugins ?? [];
+      platformInstalled = list.some((plugin: any) => plugin.id === 'personal-assistant' && plugin.enabled !== false);
       const now = Date.now();
       pluginSources = list.filter(p => p.enabled !== false && p.id !== 'tool-catalog').map(p => {
         const tools = (p.capabilities ?? []).filter((c: any) => c.kind === 'agent-tool').map((c: any) => ({ name: c.id, description: c.detail ?? '', annotations: {} }));
@@ -316,6 +320,7 @@ export default function plugin(bb: any) {
   }
 
   async function line(s: Source, tool: Tool, caller: Caller) {
+    if (s.id === platformSource && tool.inputSchema) return `${platformRef(tool.name)} — ${shortDescription(tool.description)} [платформа BB; напрямую, если инструмент есть, иначе нативный tool_call]`;
     if (s.file === 'bbplugin') return `${tool.name} — ${shortDescription(tool.description)} [плагин BB «${s.server}»; вызывай напрямую по имени ${tool.name}, если он есть в сессии]`;
     const policy = policyOf(s.id);
     const level = access(s, policy, caller);
@@ -332,7 +337,17 @@ export default function plugin(bb: any) {
 
   async function doSearch(caller: Caller, query: string, limit = 10) {
     await ready();
-    const hits = search(await visibleEntries(caller), query, limit);
+    const entries = await visibleEntries(caller);
+    const tools = await platform.list(caller);
+    if (tools.length) {
+      const source = { id: platformSource, server: 'Personal Assistant', projectName: 'Плагины BB', file: 'bbplugin' } as Source;
+      const directNames = new Set(tools.map(tool => tool.name));
+      for (let i = entries.length - 1; i >= 0; --i) {
+        if (entries[i].source.id === platformSource && directNames.has(entries[i].tool.name)) entries.splice(i, 1);
+      }
+      for (const tool of tools) entries.push({ source, tool });
+    }
+    const hits = search(entries, query, limit);
     if (!hits.length) return 'Ничего не найдено среди разрешённых этому проекту инструментов. Уточни назначение другими словами (можно по-английски) или спроси владельца о доступе.';
     const lines = await Promise.all(hits.map(h => line(h.source, h.tool, caller)));
     return lines.join('\n') + '\n\nКарточка источника (что это, что можно и нельзя): describe <источник>. Схема инструмента: describe <источник>.<инструмент>. Вызов: tool_call / bb tools call <имя> --args \'{...}\'.';
@@ -402,6 +417,12 @@ export default function plugin(bb: any) {
 
   async function doDescribe(caller: Caller, ref: string) {
     await ready();
+    const platformName = platformToolName(ref);
+    if (platformName) {
+      const tool = (await platform.list(caller)).find(tool => tool.name === platformName);
+      if (!tool) throw new Error('Нет доступа или нет такого инструмента платформы в нативном каталоге.');
+      return { tool: platformRef(tool.name), description: tool.description, inputSchema: tool.inputSchema, access: 'native tool_call' };
+    }
     const asSource = sources.get(ref.trim()) ?? pluginSources.find(p => p.id === ref.trim());
     if (asSource) {
       if (asSource.removedAt || !access(asSource, policyOf(asSource.id), caller)) throw new Error(`Нет доступа или нет такого источника: ${ref}.`);
@@ -417,6 +438,10 @@ export default function plugin(bb: any) {
   }
 
   async function doCall(caller: Caller, ref: string, args: Record<string, unknown>) {
+    const platformName = platformToolName(ref);
+    if (platformName) {
+      return { content: [{ type: 'text', text: await platform.invoke(caller, platformName, args) }], executedOn: 'BB' };
+    }
     const { s, tool } = await resolve(caller, ref);
     const decision = callDecision(s, policyOf(s.id), tool, caller);
     if (!decision.ok) throw new Error(decision.reason);
@@ -428,13 +453,14 @@ export default function plugin(bb: any) {
   }
 
   async function doRun(caller: Caller, code: string, signal?: AbortSignal) {
+    const codeCaller = { ...caller, via: 'code' } as const;
     if (!code.trim()) throw new Error('Пустой код.');
     if (code.length > 20_000) throw new Error('Код длиннее 20 000 символов.');
     bb.log.info(`tool-catalog run by project=${caller.projectId} thread=${caller.threadId ?? '-'} via=${caller.via}`);
     return runCode(code, {
-      call: async (tool, args) => toValue(await doCall({ ...caller, via: 'code' }, tool, args)),
-      search: query => doSearch(caller, query, 10),
-      describe: tool => doDescribe(caller, tool),
+      call: async (tool, args) => toValue(await doCall(codeCaller, tool, args)),
+      search: query => doSearch(codeCaller, query, 10),
+      describe: tool => doDescribe(codeCaller, tool),
     }, { signal });
   }
 
@@ -708,7 +734,9 @@ bb tools read-tools <источник> <tool,...>                отметит�
   bb.agents.configure((ctx: any) => {
     const on = exposed.has('*') || exposed.has(ctx.project.id);
     // machine_status: every conversation and schedule of this BB (С104); the rest — where the catalog has something.
-    return on ? { tools: ['tool_search', 'catalog_search', 'tool_describe', 'tool_call', 'tool_run', 'machine_status'], skills: ['tool-catalog'] } : { tools: ['machine_status'], skills: [] };
+    return on ? { tools: ['tool_search', 'catalog_search', 'tool_describe', 'tool_call', 'tool_run', 'machine_status'], skills: ['tool-catalog'] }
+      : platformInstalled ? { tools: ['catalog_search', 'tool_describe', 'tool_call', 'machine_status'], skills: [] }
+      : { tools: ['machine_status'], skills: [] };
   });
   bb.agents.contributeInstructions(() => 'Инструменты: вызывай напрямую то, что уже есть в сессии (MCP проекта, инструменты плагинов BB вроде image_generate). Чего нет — ищи в каталоге: `bb tools search <назначение>` → `bb tools describe <имя>` → `bb tools call <имя> --args \'{…}\'`; цепочку вызовов с большими промежуточными данными — `bb tools run --code \'…return итог\'` (Code Mode). Если в сессии есть tool_search (в Codex — catalog_search)/tool_describe/tool_call/tool_run — это тот же каталог. «Проектный: <проект>» работает только в своём проекте, «общий» — по выданному доступу. Вопрос о делах своей организации (как у нас принято, кто отвечает, где лежит документ, что решили, какой срок) — сначала найди в каталоге поиск знаний: `catalog_search знания` / `bb tools search знания`, затем его query.');
 
