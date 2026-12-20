@@ -161,7 +161,7 @@ import { buildArgv } from './mcpconfig.ts';
 test('cli argv: no shell, declared params only, no option injection', () => {
   const t = { name: 'history', argv: ['chat.py', { opt: '--peer', param: 'chat' }, { opt: '--history', param: 'limit' }, { flag: '--no-media', param: 'noMedia' }, { param: 'q' }],
     inputSchema: { type: 'object', properties: { chat: { type: 'string', pattern: '^[^\\n]{1,200}$' }, limit: { type: 'integer' }, noMedia: { type: 'boolean' }, q: { type: 'string' } }, required: ['chat'] } };
-  assert.deepEqual(buildArgv(t, { chat: 'ainur bot', limit: 5, noMedia: true }), ['chat.py', '--peer', 'ainur bot', '--history', '5', '--no-media']);
+  assert.deepEqual(buildArgv(t, { chat: 'example bot', limit: 5, noMedia: true }), ['chat.py', '--peer', 'example bot', '--history', '5', '--no-media']);
   assert.deepEqual(buildArgv(t, { chat: '-100123' }), ['chat.py', '--peer', '-100123']);
   assert.throws(() => buildArgv(t, { chat: 'x', q: '--rm' }), /«-»/);
   assert.throws(() => buildArgv(t, { chat: 'x', extra: 1 }), /Неизвестный/);
