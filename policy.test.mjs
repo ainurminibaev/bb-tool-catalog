@@ -80,7 +80,7 @@ test('read-only grant allows readOnly tools only; readTools override; strict blo
 
 test('tool refs and ids', () => {
   assert.equal(sourceId('Личный помощник', 'google-sheets'), 'личный-помощник/google-sheets');
-  assert.equal(sourceId('master_marketplace', 'yougile', 'UA'), 'master_marketplace/yougile@ua');
+  assert.equal(sourceId('shop', 'yougile', 'UA'), 'shop/yougile@ua');
   assert.deepEqual(parseToolRef('личный-помощник/google-sheets.get_sheet_data'), { sourceId: 'личный-помощник/google-sheets', tool: 'get_sheet_data' });
   assert.equal(parseToolRef('nope'), null);
   assert.equal(parseToolRef('a/b.'), null);
