@@ -211,3 +211,25 @@ test('docs: FastMCP Args block and Returns, enum-like patterns', () => {
   assert.equal(d.example.method, 'POST');
   assert.equal(d.returns, 'Grid data structure');
 });
+
+test('share: opens nothing by itself, with --project only that project, --off drops grants, old grants stay', async () => {
+  const { shareSource, shareHint } = await import('./policy.ts');
+  const base = { scope: 'project', grants: [] };
+  const grant = (project, mode = 'all') => ({ project, mode, by: 't', at: 0 });
+  const shared = shareSource(base);
+  assert.equal(shared.scope, 'shared');
+  assert.deepEqual(shared.grants, []);
+  assert.equal(access(src(), shared, caller('P_Z')), null);
+  const one = shareSource(base, { grant: grant('P_A') });
+  assert.deepEqual(one.grants.map(g => g.project), ['P_A']);
+  assert.equal(access(src(), one, caller('P_A')), 'all');
+  assert.equal(access(src(), one, caller('P_Z')), null);
+  const again = shareSource({ scope: 'shared', grants: [grant('P_B', 'read')] }, { grant: grant('P_A') });
+  assert.deepEqual(again.grants.map(g => g.project).sort(), ['P_A', 'P_B']);
+  assert.deepEqual(shareSource(again, { off: true }), { ...again, scope: 'project', grants: [] });
+  assert.deepEqual(base, { scope: 'project', grants: [] });
+  const hint = shareHint('x/y');
+  assert.doesNotMatch(hint, /затем bb tools grant/);
+  assert.match(hint, /bb tools share x\/y --project <имя>/);
+  assert.match(hint, /'\*'\) — только если владелец выбрал 1 или 2/);
+});

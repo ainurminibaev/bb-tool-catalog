@@ -62,6 +62,31 @@ export type Status = 'ok' | 'offline' | 'stale' | 'auth' | 'error' | 'removed' |
 
 export const DEFAULT_POLICY: Policy = { scope: 'project', grants: [] };
 
+/** One grant per project and chat: a new one replaces the old one for the same pair. */
+export function withGrant(policy: Policy, grant: Grant): Policy {
+  const same = (x: Grant) => x.project === grant.project && (x.chats?.[0] ?? '') === (grant.chats?.[0] ?? '');
+  return { ...policy, grants: [...policy.grants.filter(x => !same(x)), grant] };
+}
+
+/**
+ * bb tools share. Sharing itself opens nothing: a shared source with no grants is still seen by its own project only.
+ * With a grant (share --project …) the source opens to exactly that project in the same save — there is no moment
+ * when it is wider than asked. --off: back to the project, every grant dropped. Grants given earlier stay.
+ */
+export function shareSource(policy: Policy, opts: { off?: boolean; grant?: Grant } = {}): Policy {
+  if (opts.off) return { ...policy, scope: 'project', grants: [] };
+  const shared: Policy = { ...policy, scope: 'shared', grants: [...policy.grants] };
+  return opts.grant ? withGrant(shared, opts.grant) : shared;
+}
+
+/** The owner's choice for a new source, as one command per answer — '*' only when the owner chose "all". */
+export function shareHint(id = '<id>'): string {
+  return `По ответу владельца — одной командой, источник откроется сразу только тем, кого выбрали: ` +
+    `1) bb tools share ${id} --project '*' --read-only; 2) bb tools share ${id} --project '*' --all; ` +
+    `3) bb tools share ${id} --project <имя> [--read-only|--all] — для каждого выбранного проекта; 4) ничего не делать. ` +
+    `Всем ('*') — только если владелец выбрал 1 или 2.`;
+}
+
 export function slug(text: string): string {
   const s = text.toLowerCase().normalize('NFC').replace(/[^a-z0-9а-яё_-]+/g, '-').replace(/^-+|-+$/g, '');
   return s || 'x';

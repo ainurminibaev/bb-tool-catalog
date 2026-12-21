@@ -6,7 +6,7 @@ import { platformRef, platformSource, platformToolName, platformTools } from './
 import { MachineRow, machineRow, machinesText } from './machines.js';
 import {
   Caller, DEFAULT_POLICY, Grant, Policy, Source, Tool, access, callDecision, classifyError, isReadOnly, readKind,
-  parseToolRef, search, sourceId, statusOf, toolDoc, docsMarkdown, chatKey, parseChatGrant, conversationKey,
+  parseToolRef, search, sourceId, statusOf, toolDoc, docsMarkdown, chatKey, parseChatGrant, conversationKey, shareHint, shareSource, withGrant,
 } from './policy.js';
 
 /** First sentence of an MCP description, without Args/Returns blocks, at most 110 chars. */
@@ -230,7 +230,7 @@ export default function plugin(bb: any) {
       const reads = tools.filter(t => isReadOnly(t, policyOf(s.id))).length;
       return `• «${s.server}» — проект «${s.projectName}», машина ${s.hostName}, ${tools.length ? `${plural(tools.length, 'инструмент', 'инструмента', 'инструментов')} (чтение ${reads}, изменение ${tools.length - reads})` : `инструменты не прочитаны${s.lastError ? ': ' + s.lastError.slice(0, 120) : ''}`}. id: ${s.id}`;
     });
-    const text = `Владельцу в Telegram от каталога инструментов BB: подключён новый MCP-сервер${list.length > 1 ? 'ы' : ''}:\n${lines.join('\n')}\n\nСейчас ${list.length > 1 ? 'они видны' : 'он виден'} только своему проекту. Открыть другим проектам? Варианты: 1) всем на чтение; 2) всем полностью; 3) выбранным проектам; 4) оставить только своему.\nПо ответу владельца: bb tools share <id>, затем bb tools grant <id> --project '*' --read-only (или --all, или --project <имя>). Вариант 4 — ничего не делать.`;
+    const text = `Владельцу в Telegram от каталога инструментов BB: подключён новый MCP-сервер${list.length > 1 ? 'ы' : ''}:\n${lines.join('\n')}\n\nСейчас ${list.length > 1 ? 'они видны' : 'он виден'} только своему проекту. Открыть другим проектам? Варианты: 1) всем на чтение; 2) всем полностью; 3) выбранным проектам; 4) оставить только своему.\n${shareHint(list.length === 1 ? list[0].id : '<id>')}`;
     try { await bb.sdk.threads.send({ threadId, mode: 'auto', input: [{ type: 'text', text, mentions: [] }] }); }
     catch (error) { bb.log.warn('tool-catalog announce: ' + String(error)); }
   }
@@ -556,7 +556,8 @@ bb tools machines [--json]          какие машины на связи, с�
 bb tools docs <источник> [--json]   документация: назначение, поля, примеры, ответ
 bb tools refresh [<источник>|--all] перечитать конфиги и tools/list
 Администрирование (проект-администратор):
-bb tools share <источник> [--off]                        сделать общим / вернуть проектным
+bb tools share <источник> [--project <id|имя|*> [--read-only|--all] [--thread <id>] [--chat …]] [--off]
+                                                         сделать общим (сам по себе никого не открывает); с --project — сразу открыть только этому проекту / --off вернуть проектным
 bb tools grant <источник> --project <id|имя|*> [--read-only|--all] [--thread <id>] [--chat owner|person:<id>|group:<id>[:<тема>]]
 bb tools revoke <источник> --project <id|имя|*> [--chat …]
 bb tools strict <источник> [--off]                       вызов только через tool_call агента
@@ -583,19 +584,28 @@ bb tools read-tools <источник> <tool,...>                отметит�
           const s = await requireSource(rest[0] ?? '');
           const p: Policy = structuredClone(policyOf(s.id));
           const stamp = { updatedBy: admin.threadId!, updatedAt: Date.now() };
-          if (cmd === 'share') {
-            if (!has(rest, '--off') && s.locks?.shareable === false) return fail(`${s.id} закрыт владельцем: делиться им с другими проектами нельзя (policy.shareable=false в конфиге).`);
-            p.scope = has(rest, '--off') ? 'project' : 'shared'; if (p.scope === 'project') p.grants = [];
-          }
-          if (cmd === 'grant') {
-            if (p.scope !== 'shared') return fail(`${s.id} — проектный источник. Сначала сделай его общим: bb tools share ${s.id}`);
+          const grantFromFlags = async (): Promise<Grant | string> => {
             const project = await resolveProject(flag(rest, '--project') ?? '');
             const thread = flag(rest, '--thread');
             const chatText = flag(rest, '--chat');
             const chat = chatText === undefined ? undefined : parseChatGrant(chatText);
-            if (chatText !== undefined && !chat) return fail('--chat: owner, person:<id>, group:<id> или group:<id>:<тема>');
-            const g: Grant = { project, mode: has(rest, '--all') ? 'all' : 'read', ...(thread ? { threads: [thread] } : {}), ...(chat ? { chats: [chat] } : {}), by: admin.threadId!, at: Date.now() };
-            p.grants = [...p.grants.filter(x => !(x.project === project && (x.chats?.[0] ?? '') === (chat ?? ''))), g];
+            if (chatText !== undefined && !chat) return '--chat: owner, person:<id>, group:<id> или group:<id>:<тема>';
+            return { project, mode: has(rest, '--all') ? 'all' : 'read', ...(thread ? { threads: [thread] } : {}), ...(chat ? { chats: [chat] } : {}), by: admin.threadId!, at: Date.now() };
+          };
+          let note = '';
+          if (cmd === 'share') {
+            const off = has(rest, '--off');
+            if (!off && s.locks?.shareable === false) return fail(`${s.id} закрыт владельцем: делиться им с другими проектами нельзя (policy.shareable=false в конфиге).`);
+            const wasShared = p.scope === 'shared' && p.grants.length > 0;
+            let grant: Grant | undefined;
+            if (!off && flag(rest, '--project') !== undefined) { const g = await grantFromFlags(); if (typeof g === 'string') return fail(g); grant = g; }
+            Object.assign(p, shareSource(p, { off, grant }));
+            if (!off && wasShared) note = ' Источник уже был общим: выданный раньше доступ сохранён, share его не меняет (убрать — bb tools revoke).';
+          }
+          if (cmd === 'grant') {
+            if (p.scope !== 'shared') return fail(`${s.id} — проектный источник. Открыть одной командой: bb tools share ${s.id} --project <id|имя|*> [--read-only|--all]`);
+            const g = await grantFromFlags(); if (typeof g === 'string') return fail(g);
+            Object.assign(p, withGrant(p, g));
           }
           if (cmd === 'revoke') {
             const project = await resolveProject(flag(rest, '--project') ?? ''); const chat = flag(rest, '--chat');
@@ -605,7 +615,7 @@ bb tools read-tools <источник> <tool,...>                отметит�
           if (cmd === 'read-tools') p.readTools = (rest[1] ?? '').split(',').map(x => x.trim()).filter(Boolean);
           await savePolicy(s.id, { ...p, ...stamp });
           if (p.scope === 'shared' && !s.listedAt) await listTools(s);
-          return ok(`${s.id}: ${SCOPE_LABEL[p.scope]}; доступ: ${p.grants.map(g => `${g.project}=${g.mode}`).join(', ') || 'только проект-владелец'}${p.strict ? '; строгий' : ''}. Новые инструменты агента появятся в тредах со следующего запуска сессии.`);
+          return ok(`${s.id}: ${SCOPE_LABEL[p.scope]}; доступ: ${p.grants.map(g => `${g.project}=${g.mode}`).join(', ') || 'только проект-владелец'}${p.strict ? '; строгий' : ''}.${note} Новые инструменты агента появятся в тредах со следующего запуска сессии.`);
         }
         if (cmd === 'machines') {  // no thread needed: scripts and schedules ask too
           const rows = await machinesStatus();
