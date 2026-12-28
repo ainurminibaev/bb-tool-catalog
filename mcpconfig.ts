@@ -22,7 +22,7 @@ export type ServerConfig = {
   type?: string; command?: string; args?: string[]; env?: Record<string, string>; cwd?: string;
   url?: string; headers?: Record<string, string>;
   // type: "cli" — a command on the owner host described by hand
-  envFile?: string; // dotenv file inside the project dir; values stay on this host
+  envFile?: string; // dotenv file inside the project dir or in ~/.config/vallis/keys (keyfile.ts); values stay on this host
   description?: string; tools?: CliTool[];
   // source card (self-description): what is underneath, what is allowed/forbidden and why, how to ask for more
   card?: { underlying?: string; allowed?: string[]; forbidden?: string[]; extend?: string }; timeoutSec?: number; policy?: { shareable?: boolean; strict?: boolean };

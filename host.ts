@@ -6,13 +6,14 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { readFile, access as fsAccess } from 'node:fs/promises';
 import { constants as fsConst } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { isAbsolute, join, resolve as resolvePath } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { hide, readEnvFile } from './keyfile.js';
 import { hostContract } from './contract.js';
 import { parseIoregLock, parseMacScreen } from './machines.js';
 import { CONFIG_FILES, ConfigFile, ServerConfig, applyFixedArgs, buildArgv, expandConfig, parseDotenv, fingerprint, parseCodexConfig, hideFixedArgs, parseConfig, transportOf, truncateContent } from './mcpconfig.js';
 
 const IDLE_MS = 180_000;
-type Pooled = { client: Client; fp: string; schemas?: Map<string, any>; timer?: NodeJS.Timeout; stderr: string[]; busy: number };
+type Pooled = { client: Client; fp: string; schemas?: Map<string, any>; timer?: NodeJS.Timeout; stderr: string[]; values: string[]; busy: number };
 const pool = new Map<string, Promise<Pooled>>();
 
 function childEnv(): Record<string, string> {
@@ -33,20 +34,26 @@ async function serverConfig(dir: string, file: ConfigFile, server: string): Prom
   return config;
 }
 
-async function envFor(dir: string, raw: ServerConfig): Promise<Record<string, string>> {
+type FileEnv = { env: Record<string, string>; values: string[] };
+
+async function envFor(dir: string, raw: ServerConfig): Promise<FileEnv> {
   const env = childEnv();
-  if (!raw.envFile) return env;
-  const file = resolvePath(dir, raw.envFile);
-  if (!file.startsWith(resolvePath(dir) + '/')) throw new Error('envFile must be inside the project directory');
-  try { return { ...env, ...parseDotenv(await readFile(file, 'utf8')) }; }
-  catch { throw new Error(`Нет файла ${raw.envFile} на этой машине`); }
+  if (!raw.envFile) return { env, values: [] };
+  const { text, outside } = await readEnvFile(dir, raw.envFile);
+  const named = parseDotenv(text);
+  // The arguments of a process are seen by everyone on the machine: a key of the keys folder goes by the environment alone.
+  if (outside) for (const word of [raw.command, ...(raw.args ?? [])])
+    for (const name of Object.keys(named)) if (new RegExp(`\\$\\{${name}(?:[:}-])`).test(String(word ?? '')))
+      throw new Error(`Значение ${name} из файла ключа нельзя передать аргументом: задайте его в env или headers`);
+  return { env: { ...env, ...named }, values: Object.values(named) };
 }
 
 async function connect(dir: string, raw: ServerConfig): Promise<Pooled> {
-  const env = await envFor(dir, raw);
+  const { env, values } = await envFor(dir, raw);
   const config = expandConfig(raw, env);
   const client = new Client({ name: 'bb-tool-catalog', version: '0.1.0' });
   const stderr: string[] = [];
+  try {
   const kind = transportOf(config);
   if (kind === 'stdio') {
     if (!config.command) throw new Error('stdio MCP server has no command');
@@ -58,7 +65,8 @@ async function connect(dir: string, raw: ServerConfig): Promise<Pooled> {
     const requestInit = { headers: config.headers ?? {} };
     await client.connect(kind === 'sse' ? new SSEClientTransport(url, { requestInit }) : new StreamableHTTPClientTransport(url, { requestInit }));
   }
-  return { client, fp: fingerprint(raw), stderr, busy: 0 };
+  } catch (error) { client.close().catch(() => {}); throw describeError(error, { stderr: [], values }); }
+  return { client, fp: fingerprint(raw), stderr, values, busy: 0 };
 }
 
 async function acquire(dir: string, file: ConfigFile, server: string) {
@@ -99,10 +107,10 @@ async function schemasOf(pooled: Pooled): Promise<Map<string, any>> {
   return pooled.schemas = map;
 }
 
-function describeError(error: unknown, pooled?: Pooled) {
+function describeError(error: unknown, pooled?: Pick<Pooled, 'stderr' | 'values'>) {
   const tail = pooled?.stderr.join('').split('\n').filter(Boolean).slice(-3).join(' | ');
   const message = error instanceof Error ? error.message : String(error);
-  return new Error(tail ? `${message} (stderr: ${tail.slice(0, 600)})` : message);
+  return new Error(hide(tail ? `${message} (stderr: ${tail})` : message, pooled?.values ?? []).slice(0, message.length + 620));
 }
 
 export default experimental_defineHostEntry({
@@ -144,7 +152,7 @@ export default experimental_defineHostEntry({
     async list({ path, server, file }) {
       const raw = await serverConfig(path, file, server);
       if (raw.type === 'cli') {
-        const cfg = expandConfig(raw, await envFor(path, raw));
+        const cfg = expandConfig(raw, (await envFor(path, raw)).env);
         if (!cfg.command) throw new Error('cli source has no command');
         await fsAccess(cfg.command, fsConst.X_OK).catch(() => { throw new Error(`Команда недоступна на этой машине: ${cfg.command}`); });
         const tools = (raw.tools ?? []).map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema ?? { type: 'object', properties: {} }, annotations: { readOnlyHint: t.readOnly === true, destructiveHint: t.readOnly !== true } }));
@@ -168,18 +176,19 @@ export default experimental_defineHostEntry({
     async call({ path, server, file, tool, arguments: args, maxBytes }) {
       const raw = await serverConfig(path, file, server);
       if (raw.type === 'cli') {
-        const cfg = expandConfig(raw, await envFor(path, raw));
+        const { env, values } = await envFor(path, raw);
+        const cfg = expandConfig(raw, env);
         const def = (raw.tools ?? []).find(t => t.name === tool);
         if (!def || !cfg.command) throw new Error(`Нет инструмента ${tool}`);
         const argv = buildArgv(def, args);
-        const runEnv = { ...(await envFor(path, raw)), ...(cfg.env ?? {}) };
+        const runEnv = { ...env, ...(cfg.env ?? {}) };
         const timeout = Math.min(Math.max(raw.timeoutSec ?? 110, 5), 115) * 1000;
         const result = await new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
           execFile(cfg.command!, argv, { cwd: cfg.cwd ?? path, env: runEnv, timeout, maxBuffer: 8 * 1024 * 1024 }, (error: any, stdout, stderr) => {
             resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
           });
         });
-        const text = result.code === 0 ? (result.stdout || '(пустой вывод)') : `Код выхода ${result.code}.\n${result.stderr.slice(-2000)}\n${result.stdout.slice(-2000)}`.trim();
+        const text = hide(result.code === 0 ? (result.stdout || '(пустой вывод)') : `Код выхода ${result.code}.\n${result.stderr.slice(-2000)}\n${result.stdout.slice(-2000)}`.trim(), values);
         const { content, truncated } = truncateContent([{ type: 'text', text }], maxBytes);
         return { content, isError: result.code !== 0, truncated };
       }
