@@ -22,4 +22,6 @@
 
 Проверки: `npm test`. Откат: `bb plugin disable tool-catalog`.
 
-Не входит в Mission Control Kit; репозиторий приватный.
+Не входит в Mission Control Kit.
+
+Лицензия: [MIT](LICENSE).
